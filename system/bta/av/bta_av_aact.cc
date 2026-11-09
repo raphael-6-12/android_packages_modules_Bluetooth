@@ -57,6 +57,8 @@
 #include "osi/include/list.h"
 #include "osi/include/osi.h"  // UINT_TO_PTR PTR_TO_UINT
 #include "osi/include/properties.h"
+#include "hci/controller.h"
+#include "main/shim/entry.h"
 #include "stack/include/a2dp_api.h"
 #include "stack/include/a2dp_codec_api.h"
 #include "stack/include/a2dp_constants.h"
@@ -3077,7 +3079,214 @@ static uint8_t bta_av_get_coex_buffer_count(void) {
   return osi_property_get_int32("persist.bluetooth.a2dp_offload.coex_buf_count", 0);
 }
 
+/*******************************************************************************
+ *
+ * Qualcomm A2DP offload protocol
+ *
+ * Qualcomm controllers such as the WCN3998 (Cherokee) accept the generic
+ * HCI_CONTROLLER_A2DP command, but its stop does not release the SLIMbus
+ * transport that split A2DP and HFP share: after the first offload stop,
+ * neither A2DP nor SCO audio reaches the headset until Bluetooth restarts.
+ * Qualcomm's own stack never uses that command; it drives offload with
+ * HCI_VSQC_CONTROLLER_A2DP_OPCODE (0xFC0A): a single OFFLOAD_START, or the
+ * SELECTED_CODEC/TRANSPORT_CONFIGURATION/MEDIA_CHANNEL_CFG/START sequence on
+ * controllers that reject it, and STOP_A2DP_MEDIA. Speak that protocol on
+ * Qualcomm controllers when the device opts in with
+ * persist.bluetooth.a2dp_offload.qhci, and never mix it with the generic one.
+ *
+ ******************************************************************************/
+#define HCI_VSQC_CONTROLLER_A2DP (0x000A | HCI_GRP_VENDOR_SPECIFIC)
+#define VS_QHCI_WRITE_A2DP_MEDIA_CHANNEL_CFG 0x03
+#define VS_QHCI_START_A2DP_MEDIA 0x04
+#define VS_QHCI_STOP_A2DP_MEDIA 0x05
+#define VS_QHCI_A2DP_TRANSPORT_CONFIGURATION 0x07
+#define VS_QHCI_A2DP_SELECTED_CODEC 0x09
+#define VS_QHCI_A2DP_OFFLOAD_START 0x0A
+#define QHCI_INVALID_VSC 0x01
+#define QHCI_A2DP_TRANSPORT_SLIMBUS 0x00
+#define QHCI_A2DP_CP_FLAG_COPY_FREE 0x02
+#define QHCI_A2DP_TTP_MS 150
+#define QHCI_A2DP_MEDIA_HDR_SIZE 12
+#define QHCI_A2DP_MAX_MTU 1008
+/* Qualcomm's stack copies AVDT_CODEC_SIZE bytes and sends the command one byte
+ * short of that; match it byte for byte. */
+#define QHCI_A2DP_CODEC_INFO_LEN AVDT_CODEC_SIZE
+#define QHCI_A2DP_OFFLOAD_START_LEN (22 + QHCI_A2DP_CODEC_INFO_LEN - 1)
+
+static void offload_vendor_callback(tBTM_VSC_CMPL* param);
+
+static struct {
+  bool multi_vsc; /* controller rejected the single OFFLOAD_START */
+  uint8_t codec_type;
+  uint16_t sample_rate_hz;
+  uint8_t sbc_subbands;
+  uint8_t sbc_blocks;
+  uint16_t acl_hdl;
+  uint16_t l2c_rcid;
+  uint16_t mtu;
+} qhci_a2dp;
+
+static bool bta_av_qhci_enabled() {
+  static const bool enabled =
+          osi_property_get_bool("persist.bluetooth.a2dp_offload.qhci", false) &&
+          bluetooth::shim::GetController()->GetLocalVersionInformation().manufacturer_name_ ==
+                  LMP_COMPID_QTI;
+  return enabled;
+}
+
+static void bta_av_qhci_callback(tBTM_VSC_CMPL* param);
+
+static void bta_av_qhci_send(uint8_t* param, uint8_t len) {
+  log::info("QHCI A2DP sub-opcode {:#x}, {} bytes", param[0], len);
+  get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_VSQC_CONTROLLER_A2DP, len, param,
+                                                              bta_av_qhci_callback);
+}
+
+static void bta_av_qhci_send_selected_codec() {
+  uint8_t param[10];
+  uint8_t* p = param;
+
+  *p++ = VS_QHCI_A2DP_SELECTED_CODEC;
+  *p++ = qhci_a2dp.codec_type;
+  *p++ = 0; /* max latency */
+  *p++ = 0; /* delay reporting */
+  *p++ = 0; /* SCMS-T content protection inactive */
+  *p++ = QHCI_A2DP_CP_FLAG_COPY_FREE;
+  UINT16_TO_STREAM(p, qhci_a2dp.sample_rate_hz);
+  if (qhci_a2dp.codec_type == BTA_AV_CODEC_TYPE_SBC) {
+    *p++ = qhci_a2dp.sbc_subbands;
+    *p++ = qhci_a2dp.sbc_blocks;
+  }
+  bta_av_qhci_send(param, p - param);
+}
+
+/* Report a start result through the generic callback, so the stream state
+ * machine and the audio HAL see exactly what they see for the generic command. */
+static void bta_av_qhci_report_start(uint8_t status) {
+  uint8_t buf[2] = {status, VS_HCI_A2DP_OFFLOAD_START};
+  tBTM_VSC_CMPL cmpl = {};
+
+  cmpl.opcode = HCI_CONTROLLER_A2DP;
+  cmpl.param_len = sizeof(buf);
+  cmpl.p_param_buf = buf;
+  offload_vendor_callback(&cmpl);
+}
+
+static void bta_av_qhci_callback(tBTM_VSC_CMPL* param) {
+  uint8_t status = param->param_len > 0 ? param->p_param_buf[0] : 0xff;
+  uint8_t sub_opcode = param->param_len > 1 ? param->p_param_buf[1] : 0;
+  uint8_t cmd[8];
+  uint8_t* p = cmd;
+
+  log::info("QHCI A2DP reply sub-opcode {:#x} status {:#x}", sub_opcode, status);
+
+  /* The media path is released whatever the stop returns, and a stop reply
+   * must never be reported as a failed start. */
+  if (sub_opcode == VS_QHCI_STOP_A2DP_MEDIA) {
+    return;
+  }
+
+  if (status == QHCI_INVALID_VSC && sub_opcode == VS_QHCI_A2DP_OFFLOAD_START) {
+    log::info("single offload start not supported, using the multi command start");
+    qhci_a2dp.multi_vsc = true;
+    bta_av_qhci_send_selected_codec();
+    return;
+  }
+
+  if (status != 0) {
+    bta_av_qhci_report_start(status);
+    return;
+  }
+
+  switch (sub_opcode) {
+    case VS_QHCI_A2DP_SELECTED_CODEC:
+      *p++ = VS_QHCI_A2DP_TRANSPORT_CONFIGURATION;
+      *p++ = QHCI_A2DP_TRANSPORT_SLIMBUS;
+      *p++ = qhci_a2dp.codec_type;
+      bta_av_qhci_send(cmd, p - cmd);
+      break;
+    case VS_QHCI_A2DP_TRANSPORT_CONFIGURATION:
+      *p++ = VS_QHCI_WRITE_A2DP_MEDIA_CHANNEL_CFG;
+      *p++ = 0;
+      UINT16_TO_STREAM(p, qhci_a2dp.acl_hdl);
+      UINT16_TO_STREAM(p, qhci_a2dp.l2c_rcid);
+      UINT16_TO_STREAM(p, qhci_a2dp.mtu);
+      bta_av_qhci_send(cmd, p - cmd);
+      break;
+    case VS_QHCI_WRITE_A2DP_MEDIA_CHANNEL_CFG:
+      *p++ = VS_QHCI_START_A2DP_MEDIA;
+      *p++ = 0;
+      bta_av_qhci_send(cmd, p - cmd);
+      break;
+    case VS_QHCI_A2DP_OFFLOAD_START:
+    case VS_QHCI_START_A2DP_MEDIA:
+      bta_av_qhci_report_start(0);
+      break;
+    default:
+      break;
+  }
+}
+
+static void bta_av_qhci_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* offload_start) {
+  uint8_t param[22 + QHCI_A2DP_CODEC_INFO_LEN] = {};
+  uint8_t* p = param;
+
+  qhci_a2dp.codec_type = static_cast<uint8_t>(offload_start->codec_type);
+  qhci_a2dp.sample_rate_hz = static_cast<uint16_t>(A2DP_GetTrackSampleRate(p_scb->cfg.codec_info));
+  if (qhci_a2dp.codec_type == BTA_AV_CODEC_TYPE_SBC) {
+    qhci_a2dp.sbc_subbands = A2DP_GetNumberOfSubbandsSbc(p_scb->cfg.codec_info);
+    qhci_a2dp.sbc_blocks = A2DP_GetNumberOfBlocksSbc(p_scb->cfg.codec_info);
+  }
+  qhci_a2dp.acl_hdl = offload_start->acl_hdl;
+  qhci_a2dp.l2c_rcid = offload_start->l2c_rcid;
+  /* Qualcomm's MTU includes the AVDTP media header */
+  qhci_a2dp.mtu = std::min<uint16_t>(offload_start->mtu + QHCI_A2DP_MEDIA_HDR_SIZE,
+                                     QHCI_A2DP_MAX_MTU);
+
+  bta_av_cb.offload_start_pending_hndl = p_scb->hndl;
+  bta_av_cb.offload_start_v2 = false;
+  log::info("QHCI offload start: codec {:#x}, rate {:#x}/{} Hz, ACL {:#x}, L2CAP {:#x}, MTU {}",
+            qhci_a2dp.codec_type, offload_start->sample_rate, qhci_a2dp.sample_rate_hz,
+            qhci_a2dp.acl_hdl, qhci_a2dp.l2c_rcid, qhci_a2dp.mtu);
+
+  if (qhci_a2dp.multi_vsc) {
+    bta_av_qhci_send_selected_codec();
+    return;
+  }
+
+  *p++ = VS_QHCI_A2DP_OFFLOAD_START;
+  *p++ = qhci_a2dp.codec_type;
+  *p++ = QHCI_A2DP_TRANSPORT_SLIMBUS;
+  *p++ = qhci_a2dp.codec_type; /* stream type */
+  *p++ = 0;                    /* device index */
+  *p++ = 0;                    /* max latency */
+  *p++ = 0;                    /* delay reporting */
+  *p++ = 0;                    /* SCMS-T content protection inactive */
+  *p++ = QHCI_A2DP_CP_FLAG_COPY_FREE;
+  UINT16_TO_STREAM(p, static_cast<uint16_t>(offload_start->sample_rate)); /* rate bitmask */
+  UINT16_TO_STREAM(p, qhci_a2dp.acl_hdl);
+  UINT16_TO_STREAM(p, qhci_a2dp.l2c_rcid);
+  UINT16_TO_STREAM(p, qhci_a2dp.mtu);
+  *p++ = 1; /* stream start */
+  *p++ = 0; /* split ACL */
+  *p++ = 0; /* channel mode (TWS only) */
+  UINT16_TO_STREAM(p, QHCI_A2DP_TTP_MS);
+  memcpy(p, p_scb->cfg.codec_info, QHCI_A2DP_CODEC_INFO_LEN);
+  bta_av_qhci_send(param, QHCI_A2DP_OFFLOAD_START_LEN);
+}
+
+static void bta_av_qhci_offload_stop() {
+  uint8_t param[2] = {VS_QHCI_STOP_A2DP_MEDIA, 0};
+
+  bta_av_qhci_send(param, sizeof(param));
+}
+
 static void bta_av_vendor_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* offload_start) {
+  if (bta_av_qhci_enabled()) {
+    bta_av_qhci_offload_start(p_scb, offload_start);
+    return;
+  }
+
   uint8_t* param = reinterpret_cast<uint8_t*>(osi_malloc(sizeof(tBT_A2DP_OFFLOAD)));
   log::debug("");
 
@@ -3175,6 +3384,11 @@ void bta_av_vendor_offload_stop() {
   uint8_t* p_param = param;
 
   log::debug("");
+
+  if (bta_av_qhci_enabled()) {
+    bta_av_qhci_offload_stop();
+    return;
+  }
 
   if (bta_av_cb.offload_start_v2) {
     tBTA_AV_SCB* p_scb = bta_av_hndl_to_scb(bta_av_cb.offload_started_hndl);
