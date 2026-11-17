@@ -3108,6 +3108,13 @@ static uint8_t bta_av_get_coex_buffer_count(void) {
 #define QHCI_A2DP_TTP_MS 150
 #define QHCI_A2DP_MEDIA_HDR_SIZE 12
 #define QHCI_A2DP_MAX_MTU 1008
+/* Codec IDs of the QHCI commands; they are not the AOSP tBTA_AV_CODEC_TYPE
+ * values (SBC is 0 here, 1 there). */
+#define QHCI_A2DP_CODEC_SBC 0x00
+#define QHCI_A2DP_CODEC_AAC 0x02
+#define QHCI_A2DP_CODEC_LDAC 0x04
+#define QHCI_A2DP_CODEC_APTX 0x08
+#define QHCI_A2DP_CODEC_APTX_HD 0x09
 /* Qualcomm's stack copies AVDT_CODEC_SIZE bytes and sends the command one byte
  * short of that; match it byte for byte. */
 #define QHCI_A2DP_CODEC_INFO_LEN AVDT_CODEC_SIZE
@@ -3153,7 +3160,7 @@ static void bta_av_qhci_send_selected_codec() {
   *p++ = 0; /* SCMS-T content protection inactive */
   *p++ = QHCI_A2DP_CP_FLAG_COPY_FREE;
   UINT16_TO_STREAM(p, qhci_a2dp.sample_rate_hz);
-  if (qhci_a2dp.codec_type == BTA_AV_CODEC_TYPE_SBC) {
+  if (qhci_a2dp.codec_type == QHCI_A2DP_CODEC_SBC) {
     *p++ = qhci_a2dp.sbc_subbands;
     *p++ = qhci_a2dp.sbc_blocks;
   }
@@ -3230,23 +3237,48 @@ static void bta_av_qhci_callback(tBTM_VSC_CMPL* param) {
 static void bta_av_qhci_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* offload_start) {
   uint8_t param[22 + QHCI_A2DP_CODEC_INFO_LEN] = {};
   uint8_t* p = param;
+  uint16_t mtu = offload_start->mtu;
 
-  qhci_a2dp.codec_type = static_cast<uint8_t>(offload_start->codec_type);
+  switch (offload_start->codec_type) {
+    case BTA_AV_CODEC_TYPE_SBC:
+      qhci_a2dp.codec_type = QHCI_A2DP_CODEC_SBC;
+      break;
+    case BTA_AV_CODEC_TYPE_AAC:
+      qhci_a2dp.codec_type = QHCI_A2DP_CODEC_AAC;
+      break;
+    case BTA_AV_CODEC_TYPE_APTX:
+      qhci_a2dp.codec_type = QHCI_A2DP_CODEC_APTX;
+      mtu = std::min<uint16_t>(mtu, MAX_2MBPS_AVDTP_MTU);
+      break;
+    case BTA_AV_CODEC_TYPE_APTXHD:
+      qhci_a2dp.codec_type = QHCI_A2DP_CODEC_APTX_HD;
+      mtu = std::min<uint16_t>(mtu, MAX_2MBPS_AVDTP_MTU);
+      break;
+    case BTA_AV_CODEC_TYPE_LDAC:
+      qhci_a2dp.codec_type = QHCI_A2DP_CODEC_LDAC;
+      mtu = std::min<uint16_t>(mtu, MAX_2MBPS_AVDTP_MTU);
+      break;
+    default:
+      log::error("QHCI offload: codec {:#x} not supported", offload_start->codec_type);
+      bta_av_cb.offload_start_pending_hndl = p_scb->hndl;
+      bta_av_qhci_report_start(BTA_AV_FAIL);
+      return;
+  }
   qhci_a2dp.sample_rate_hz = static_cast<uint16_t>(A2DP_GetTrackSampleRate(p_scb->cfg.codec_info));
-  if (qhci_a2dp.codec_type == BTA_AV_CODEC_TYPE_SBC) {
+  if (qhci_a2dp.codec_type == QHCI_A2DP_CODEC_SBC) {
     qhci_a2dp.sbc_subbands = A2DP_GetNumberOfSubbandsSbc(p_scb->cfg.codec_info);
     qhci_a2dp.sbc_blocks = A2DP_GetNumberOfBlocksSbc(p_scb->cfg.codec_info);
   }
   qhci_a2dp.acl_hdl = offload_start->acl_hdl;
   qhci_a2dp.l2c_rcid = offload_start->l2c_rcid;
   /* Qualcomm's MTU includes the AVDTP media header */
-  qhci_a2dp.mtu = std::min<uint16_t>(offload_start->mtu + QHCI_A2DP_MEDIA_HDR_SIZE,
-                                     QHCI_A2DP_MAX_MTU);
+  qhci_a2dp.mtu = std::min<uint16_t>(mtu + QHCI_A2DP_MEDIA_HDR_SIZE, QHCI_A2DP_MAX_MTU);
 
   bta_av_cb.offload_start_pending_hndl = p_scb->hndl;
   bta_av_cb.offload_start_v2 = false;
-  log::info("QHCI offload start: codec {:#x}, rate {:#x}/{} Hz, ACL {:#x}, L2CAP {:#x}, MTU {}",
-            qhci_a2dp.codec_type, offload_start->sample_rate, qhci_a2dp.sample_rate_hz,
+  log::info("QHCI offload start: codec {:#x} (QHCI {:#x}), rate {:#x}/{} Hz, ACL {:#x}, L2CAP {:#x}, MTU {}",
+            offload_start->codec_type, qhci_a2dp.codec_type, offload_start->sample_rate,
+            qhci_a2dp.sample_rate_hz,
             qhci_a2dp.acl_hdl, qhci_a2dp.l2c_rcid, qhci_a2dp.mtu);
 
   if (qhci_a2dp.multi_vsc) {
